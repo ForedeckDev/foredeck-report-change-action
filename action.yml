@@ -1,0 +1,142 @@
+name: Foredeck report-change
+description: >-
+  Report each pull request to Foredeck as a Change: who or which agent wrote it, its CI results, deploys and reverts.
+author: Foredeck
+branding:
+  icon: git-pull-request
+  color: gray-dark
+
+inputs:
+  api-key:
+    description: >-
+      Foredeck SERVER API key (fd_server_...), from a secret. When empty the Action
+      prints a notice and sends nothing (this also covers fork PRs on pull_request).
+    required: false
+    default: ''
+  api-url:
+    description: >-
+      Foredeck events API base URL. Leave it empty for Foredeck's hosted API,
+      https://foredeck.ai/api/events. Set it only if Foredeck gave you another URL.
+    required: false
+    default: ''
+  github-token:
+    description: Read-only token for GitHub REST reads (PRs, commits, check runs, deployments).
+    required: false
+    default: ${{ github.token }}
+  pipeline:
+    description: Pipeline name to stamp on the Change.
+    required: false
+    default: ''
+  services:
+    description: Comma list of services sent as the Change's services.
+    required: false
+    default: ''
+  command:
+    description: >-
+      auto | change | verdicts | deploy | rollback. auto picks from the event
+      (pull_request/pull_request_target/push -> change, workflow_run/check_suite -> verdicts,
+      deployment_status -> deploy), and a pull request that closes merged also records the CI
+      results on its head commit. Set it explicitly on workflow_dispatch or schedule.
+      rollback reports a rollback (POST /v1/failures) and is never picked by auto; its
+      api-key needs the factory:control scope.
+    required: false
+    default: auto
+  service:
+    description: >-
+      Deploy marker service; the repository's name in lowercase when unset. A comma list sends one marker per
+      service with the same commit range. For rollback, the service(s) rolled back: one report per service.
+    required: false
+    default: ''
+  env:
+    description: >-
+      Deploy marker environment. Defaults to the GitHub Deployment's environment.
+      Required for rollback: the environment rolled back.
+    required: false
+    default: ''
+  version:
+    description: Deploy marker version. Defaults to the 12-character short SHA.
+    required: false
+    default: ''
+  sha:
+    description: >-
+      Deploy marker commit: the one you deployed, as a full 40-character SHA. Defaults to the GitHub Deployment's SHA,
+      or GITHUB_SHA outside deployment_status. Set it when the workflow runs from a different commit
+      than it deploys, such as a manual release or a rollback dispatched from main.
+    required: false
+    default: ''
+  to-version:
+    description: >-
+      rollback: the version you rolled back to, as your deploy markers name it. Send it: without it
+      Foredeck takes the latest deploy as the one undone, and may wait up to an hour for its marker.
+    required: false
+    default: ''
+  reason:
+    description: >-
+      rollback (required): why you rolled back, cut to 500 characters. It leaves your CI as it is,
+      so pass a workflow_dispatch input the person types, and never paste a secret into it.
+    required: false
+    default: ''
+  external-id:
+    description: >-
+      rollback: the base of the report's id (default gha-<run id>). The Action adds a hash of env and
+      service, so each service and env gets its own id; a re-run sends the same id and updates the same failure.
+    required: false
+    default: ''
+  branch-prefixes:
+    description: 'JSON map of branch prefix to agent, for example {"devin/": {"agent_vendor": "cognition", "agent_name": "devin"}}.'
+    required: false
+    default: ''
+  fail-on-error:
+    description: Fail the step when reporting fails. By default a failed report is a warning and the workflow continues.
+    required: false
+    default: 'false'
+  dry-run:
+    description: Build and print every payload; send nothing to Foredeck. Works without api-key and api-url.
+    required: false
+    default: 'false'
+  prompt-version:
+    description: >-
+      Your own prompt version for agent Changes, sent as it is (trimmed, at most 256 characters).
+      Overrides the fingerprint. Never sent on a human Change.
+    required: false
+    default: ''
+  prompt-fingerprint:
+    description: >-
+      When no prompt-version is set, send r- and a 12-hex hash of the repo's committed agent
+      instruction files at the PR's merge base, the same set for every agent (every CLAUDE.md, AGENTS.md
+      and GEMINI.md; .claude/, .mcp.json, .cursor/, .github/copilot-instructions.md
+      and .github/instructions/ at the root), with your team's fingerprint globs applied. Sent on a pull request's opened, synchronize, reopened and closed (change or verdicts), and in
+      push mode. Only the hash is sent. A value from the foredeck CLI or plugin always wins. false turns it off.
+    required: false
+    default: 'true'
+  scan-code-refs:
+    description: >-
+      On a pull request merged into the default branch (or command change on a push to it), read the checked-out tree as text and
+      report where code reads each of your Flag keys: the key, the file's path and the line number,
+      and nothing else from the file. Needs actions/checkout of the default branch before this step
+      and an api-key with tasks:write. Skips node_modules, dist, build, vendor, binaries and files over
+      1 MB; stops at 20,000 files or 5,000 references and marks the scan truncated.
+    required: false
+    default: 'false'
+
+outputs:
+  change-id:
+    description: Id of the (first) Change reported.
+  author-kind:
+    description: human, agent or mixed.
+  agent-name:
+    description: The attributed agent, empty for a human Change.
+  status:
+    description: The Change status sent (proposed, closed or merged).
+  verdicts:
+    description: Number of verdicts recorded.
+  deploy-commits:
+    description: Number of commit SHAs sent with each deploy marker.
+  failure-id:
+    description: rollback - the id of the (first) failure reported.
+  prompt-version:
+    description: The prompt version sent on the (first) Change, empty when none was sent.
+
+runs:
+  using: node24
+  main: dist/index.js
