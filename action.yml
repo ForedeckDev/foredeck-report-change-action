@@ -9,7 +9,7 @@ branding:
 inputs:
   api-key:
     description: >-
-      Foredeck SERVER API key (fd_server_...), from a secret. When empty the Action
+      Foredeck project SERVER API key (fd_server_...), from a secret. When empty the Action
       prints a notice and sends nothing (this also covers fork PRs on pull_request).
     required: false
     default: ''
@@ -33,12 +33,13 @@ inputs:
     default: ''
   command:
     description: >-
-      auto | change | verdicts | deploy | rollback. auto picks from the event
+      auto | change | verdicts | deploy | rollback | config-plan | config-sync. auto picks from the event
       (pull_request/pull_request_target/push -> change, workflow_run/check_suite -> verdicts,
       deployment_status -> deploy), and a pull request that closes merged also records the CI
       results on its head commit. Set it explicitly on workflow_dispatch or schedule.
       rollback reports a rollback (POST /v1/failures) and is never picked by auto; its
-      api-key needs the factory:control scope.
+      api-key needs the factory:control scope. config-plan shows what your foredeck.yaml would change
+      in Foredeck, and config-sync applies it; auto never picks them, and any error fails the step.
     required: false
     default: auto
   service:
@@ -50,7 +51,8 @@ inputs:
   env:
     description: >-
       Deploy marker environment. Defaults to the GitHub Deployment's environment.
-      Required for rollback: the environment rolled back.
+      Required for rollback: the environment rolled back. For config-plan and config-sync, the
+      file's environment to use; its own top-level env when unset.
     required: false
     default: ''
   version:
@@ -87,11 +89,15 @@ inputs:
     required: false
     default: ''
   fail-on-error:
-    description: Fail the step when reporting fails. By default a failed report is a warning and the workflow continues.
+    description: >-
+      Fail the step when reporting fails. By default a failed report is a warning and the workflow continues.
+      A report refused because of the key (400 project_required, 401, 403, 409 no_projects) always fails the step.
     required: false
     default: 'false'
   dry-run:
-    description: Build and print every payload; send nothing to Foredeck. Works without api-key and api-url.
+    description: >-
+      Build and print every payload; send nothing to Foredeck. Works without api-key and api-url.
+      For config-sync, show the plan and apply nothing, which needs an api-key.
     required: false
     default: 'false'
   prompt-version:
@@ -118,6 +124,27 @@ inputs:
       1 MB; stops at 20,000 files or 5,000 references and marks the scan truncated.
     required: false
     default: 'false'
+  config-file:
+    description: >-
+      config-plan and config-sync: the file, from the top of the checkout. By default foredeck.yaml,
+      foredeck.yml or foredeck.json there.
+    required: false
+    default: ''
+  config-prune:
+    description: >-
+      config-plan and config-sync: also delete monitors this file created and no longer declares.
+    required: false
+    default: 'false'
+  project:
+    description: >-
+      The project's id, sent with every request. Only an organization key needs it; a project key names its own.
+    required: false
+    default: ''
+  experiments-url:
+    description: >-
+      config-plan and config-sync: Foredeck experiment API base URL. Set it only when you set api-url.
+    required: false
+    default: ''
 
 outputs:
   change-id:
