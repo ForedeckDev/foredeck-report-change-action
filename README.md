@@ -8,12 +8,16 @@ production and records its outcome (`survived`, `regressed`, `rolled_back`, `rev
 The Action reads from GitHub and writes only to Foredeck. It needs read-only permissions. It never comments on a
 pull request, sets a commit status, or checks out or runs a pull request's code.
 
+It can also show what your `foredeck.yaml` would change in Foredeck, and apply it after a merge
+([Config as code](#config-as-code)). That's off unless you add it.
+
 You need a Foredeck account and an API key. Foredeck is invite-only for now: ask for access at
-[foredeck.ai](https://foredeck.ai). Without a key the Action prints a notice and sends nothing.
+[foredeck.ai](https://foredeck.ai). Without a key the Action prints a notice and sends nothing (`config-sync` fails).
 
 ## Set up a repo
 
-1. In Foredeck, open **Settings**, then **API Keys**, and create a **server** key (`fd_server_...`). Tick nothing:
+1. In Foredeck, open the project this repo reports to, then **Settings**, then **API keys**, and create a **project**
+   server key (`fd_server_...`) there, not an organization key. Tick nothing:
    reporting needs no scope. Tick **Work write** (the `tasks:write` scope) only if pull requests should link to
    Foredeck tasks and close them. The key is shown once.
 2. Add it to the repo as an Actions secret named `FOREDECK_API_KEY` (**Settings → Secrets and variables → Actions**,
@@ -82,14 +86,14 @@ To link a pull request to a Foredeck task, put `Completes F-12` on its own line 
 `@v1` runs whatever we release next.
 
 ```yaml
-      - uses: ForedeckDev/foredeck-report-change-action@<full commit SHA>   # v1.0.0
+      - uses: ForedeckDev/foredeck-report-change-action@<full commit SHA>   # v1.1.0
 ```
 
 Each release on the [releases page](https://github.com/ForedeckDev/foredeck-report-change-action/releases) names its
 commit. Or look it up:
 
 ```sh
-git ls-remote https://github.com/ForedeckDev/foredeck-report-change-action refs/tags/v1.0.0
+git ls-remote https://github.com/ForedeckDev/foredeck-report-change-action refs/tags/v1.1.0
 ```
 
 `dist/index.js` is committed and not minified, so the code at the commit you pin is the code that runs, and you can
@@ -114,6 +118,7 @@ token with these permissions.
 - GitHub-hosted runners work as they are. The Action runs on Node 24 (`node24`), so a self-hosted runner needs
   Actions Runner 2.327.1 or later.
 - The runner must reach `https://foredeck.ai` and the GitHub API.
+- The config commands need `git` on the runner.
 
 ## What it reports
 
@@ -275,18 +280,99 @@ jobs:
   environment: set a different `external-id`.
 - **Output:** `failure-id`, the first report's id.
 
+## Config as code
+
+If you keep Flags, experiments, monitors, log-based metrics or SLOs in a `foredeck.yaml`, two commands run it from CI:
+
+- **`config-plan`** shows on a pull request what merging would change. It changes nothing.
+- **`config-sync`** applies the file after the merge, as `foredeck sync` does.
+
+`auto` never picks either one.
+
+```yaml
+# .github/workflows/foredeck-config.yml
+name: foredeck-config
+on:
+  pull_request:
+  push:
+    branches: [main]            # your default branch
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ForedeckDev/foredeck-report-change-action@v1   # better: a full commit SHA
+        with:
+          command: config-plan
+          api-key: ${{ secrets.FOREDECK_API_KEY }}           # a server key with nothing ticked
+
+  sync:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: foredeck-config                             # holds the config:write key
+    concurrency:
+      group: foredeck-config-sync
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ForedeckDev/foredeck-report-change-action@v1
+        with:
+          command: config-sync
+          api-key: ${{ secrets.FOREDECK_CONFIG_KEY }}
+```
+
+**The sync key can change production:** it can turn Flags on and off and edit monitors. Create a server key with
+**Config write** ticked (the `config:write` scope), and keep it in a [GitHub environment](https://docs.github.com/actions/deployment/targeting-different-environments/using-environments-for-deployment)
+limited to your default branch, as above. On a private repository, environments need a paid GitHub plan. Never give it to the plan job. What a merge can change is decided by who
+reviews the file.
+
+| | `config-plan` | `config-sync` |
+|---|---|---|
+| Runs on | `pull_request`, or where `config-sync` runs | A push to the default branch, or `workflow_dispatch` from it. It fails on any other event |
+| Key | A server key with no scope | `config:write` |
+| No key, as on a fork's pull request | A notice, and it passes | Fails |
+| A bad file, a channel or Flag that doesn't exist, an API error | Fails | Fails. With any of these in the plan, nothing is applied |
+| Changes to make | Passes | Applies them, and fails if any didn't apply |
+| A conflict: edited in the app since the last sync, another file's monitor or log-based metric, or one made in the app that `managed: true` would change | Passes, with a warning | Applies the rest, then fails |
+| In the file, but made in the app | A warning. Sync skips it until you set `managed: true` on it | The same |
+| `dry-run: true` | No difference | Only the plan |
+
+- **Only the newest commit is applied.** `config-sync` fails when the default branch has moved past the run's commit,
+  so re-running an old job can't put an old file back. Don't filter the `push` trigger by `paths`: a later commit that
+  doesn't touch the file would skip the sync that should have applied it. A push made with a workflow's own
+  `GITHUB_TOKEN`, or marked `[skip ci]`, starts no sync: run this workflow by hand from the default branch after one.
+- **The summary and the log name what's in the file,** with old and new values, including for things made in the app. **On a
+  public repository, anyone can read it.** It leaves out a variation's `config`, your account's id, and who edited what.
+- **SLOs and production environments** are listed as declared, not compared. `config-sync` applies them.
+- **Nothing is deleted** unless you set `config-prune: true`, which deletes monitors the file created and no longer
+  declares.
+- **A new Flag that a new monitor rolls back** has to merge first: the plan fails until the Flag exists.
+- **Keep each Flag in one file.** Two files that name the same Flag for one service overwrite each other.
+- **Some Flag changes need a person,** whatever the key's scope: for a Flag that guards a task or runs an experiment,
+  turning it on in production beyond its cohort, changing its variations, or restoring it. The plan can't tell, so the
+  sync fails on it. Make that change in the app.
+- **Don't change `env`,** in the file or the workflow, once it's synced: it can point the file's monitors at another
+  environment.
+- **The file** must be a regular file under 1 MB inside the checkout. For one that isn't at the top, set `config-file`.
+
 ## Inputs
 
 | Input | Default | Meaning |
 |---|---|---|
-| `api-key` | none | Foredeck **server** key, from a secret. Masked in logs. Empty means a notice, no calls, and the step passes |
+| `api-key` | none | Foredeck **server** key, from a secret. Masked in logs. Empty means a notice, no calls, and the step passes, except for `config-sync`, which fails |
 | `api-url` | `https://foredeck.ai/api/events` | Foredeck's events API. Leave it unset unless Foredeck gave you another URL |
 | `github-token` | `${{ github.token }}` | Read-only token for GitHub's API |
-| `command` | `auto` | `auto`, `change`, `verdicts`, `deploy` or `rollback` (never picked by `auto`). `auto` picks from the event ([What it reports](#what-it-reports)) |
+| `command` | `auto` | `auto`, `change`, `verdicts`, `deploy`, `rollback`, `config-plan` or `config-sync`. `auto` never picks the last three; it picks from the event ([What it reports](#what-it-reports)) |
 | `pipeline` | none | A name for the pipeline that produced the Change, stamped on it |
 | `services` | none | Comma list of the services the Change touches, sent on the Change |
 | `service` | the repository's name in lowercase, for a deploy marker | Deploy marker service. A comma list sends one marker per service with the same commits. For `rollback`, the services rolled back (required) |
-| `env` | the Deployment's environment | Deploy marker environment. Required for `command: deploy` outside `deployment_status`, and for `rollback` |
+| `env` | the Deployment's environment | Deploy marker environment. Required for `command: deploy` outside `deployment_status`, and for `rollback`. For the config commands, the file's environment to use (default: the file's `env`) |
 | `version` | 12-character short SHA | Deploy marker version |
 | `sha` | the Deployment's SHA, else `GITHUB_SHA` | The commit you deployed, as a full 40-character SHA |
 | `to-version` | none | `rollback`: the version rolled back to |
@@ -296,8 +382,12 @@ jobs:
 | `prompt-version` | none | Your own prompt version for agent Changes, sent as it is (trimmed, at most 256 characters). Overrides the fingerprint. Never sent on a human Change |
 | `prompt-fingerprint` | `true` | With no `prompt-version`, send a hash of the agent's instruction files ([below](#prompt-version)). `false` reads and sends nothing |
 | `scan-code-refs` | `false` | On a pull request merged into the default branch, report where code reads each Flag key ([below](#where-code-reads-a-flag)) |
-| `fail-on-error` | `false` | Fail the step when reporting fails. By default a failed report is a warning and the workflow continues |
-| `dry-run` | `false` | Build and print everything; send nothing to Foredeck. Works without `api-key` |
+| `config-file` | `foredeck.yaml`, `foredeck.yml` or `foredeck.json` | Config commands: the file, from the top of the checkout |
+| `config-prune` | `false` | Config commands: also delete monitors this file created and no longer declares |
+| `project` | the key's own | The project's id (not its slug), sent with every request. Only an organization key needs it: a project key already names its project |
+| `experiments-url` | `https://foredeck.ai/api/experiments` | Config commands: Foredeck's experiment API. Set it when you set `api-url`, and leave it unset otherwise |
+| `fail-on-error` | `false` | Fail the step when reporting fails. By default a failed report is a warning and the workflow continues. A refused key (400 `project_required`, 401, 403, 409 `no_projects`) and the config commands always fail the step |
+| `dry-run` | `false` | Build and print everything; send nothing to Foredeck. Works without `api-key`, except for the config commands |
 
 ## Outputs
 
@@ -361,7 +451,8 @@ The key needs **Work write**. Only the default branch is scanned. Each scan repl
 ## What is sent, and what never is
 
 Every request to Foredeck is checked against an allowlist before it leaves the runner. A field or URL that isn't on
-it fails the request. The Action contacts two hosts: the GitHub API and Foredeck.
+it fails the request. The Action contacts two hosts: the GitHub API and Foredeck. This table is the reporting
+commands; [the config commands](#what-the-config-commands-send) follow it.
 
 | Sent to Foredeck | Where it comes from |
 |---|---|
@@ -384,22 +475,47 @@ it fails the request. The Action contacts two hosts: the GitHub API and Foredeck
 | The Action's version, and `source: github-action` on each Change and deploy marker | Built in |
 
 **Read from Foredeck:** your team's two fingerprint glob lists; the Flag key of a task named in a `Completes` line;
-and, with `scan-code-refs: true`, your account's Flag keys. Nothing else.
+and, with `scan-code-refs: true`, your account's Flag keys. Nothing else, except for the config commands.
 
-**Never sent:** file contents, diffs, commit messages, email addresses, the author's GitHub login, the description
+**Never sent by the reporting commands:** file contents, diffs, commit messages, email addresses, the author's GitHub login, the description
 beyond the task keys, a Deployment's description or creator, trailer text other than the name and model above, and
 file paths outside a `scan-code-refs` scan. Commit messages, trailers and author details are read on the runner to
-work out who wrote the change and what it reverts, and they stay there.
+work out who wrote the change and what it reverts, and they stay there. `config-sync` sends what your config file
+declares ([below](#what-the-config-commands-send)).
 
 **Text you write is sent as you wrote it:** the pull request's title, the branch name, check names, `pipeline`,
 `services`, `service`, `env`, `version`, a `prompt-version` label and a rollback's `reason`. Don't put a secret in
 any of them.
 
+### What the config commands send
+
+Their own list of requests is allowed, and everything else, redirects included, is refused before it leaves the
+runner. The reporting commands can't make these requests.
+
+| Command | Requests |
+|---|---|
+| Both | Reads the key's project, your Flags, experiments, monitors, log-based metrics and notification channels. The file isn't sent |
+| `config-sync` only | Reads the service's SLOs. Creates and updates the Flags, experiments, monitors, log-based metrics and SLOs the file declares, restores a declared Flag that's archived, and sets the service's production environments. With `config-prune: true`, deletes monitors |
+
+For each thing the file declares, `config-sync` sends its full state, **with defaults for what the file leaves out**,
+and a variation's `config` as you wrote it. With it go the project's id, the service, the file's path in the repository,
+and a hash of what was declared, which marks the file as the owner. Don't put a secret in the file.
+
 ## When reporting fails
 
-- Reporting never fails your workflow. A failed call, after retrying network errors, 429 and 5xx three times, is a
-  warning and a line in the job summary, and the step passes. Set `fail-on-error: true` to fail instead.
+- A failed report doesn't fail your workflow. A failed call, after retrying network errors, 429 and 5xx three times,
+  is a warning and a line in the job summary, and the step passes. Set `fail-on-error: true` to fail instead.
+- The step fails, whatever `fail-on-error` says, when Foredeck refuses a report because of the key itself, since no
+  report gets through until you fix it:
+  - `400 project_required`: the key is an organization key. Make a project key in the project this repo reports to,
+    or set `project` to that project's id.
+  - `401`: the key is unknown, revoked or expired. Make a new one and update the secret.
+  - `403`: the step quotes Foredeck's reason. Usually the key is a client key (`fd_client_`, use a server key), lacks
+    a scope the report needs (`rollback` needs `factory:control`), belongs to an archived project, or `project` names
+    a project outside the key's organization.
+  - `409 no_projects`: an organization key whose organization has no live project. Create one, then a key in it.
 - The step always fails on an invalid input.
+- The config commands aren't reporting: any error fails the step, whatever `fail-on-error` says.
 
 ## Security
 
